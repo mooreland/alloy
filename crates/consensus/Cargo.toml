@@ -60,6 +60,10 @@ thiserror.workspace = true
 either.workspace = true
 once_cell = { workspace = true, features = ["race", "alloc"] }
 secp256k1 = { workspace = true, optional = true, features = ["recovery", "global-context", "std"] }
+elliptic-curve = { version = "0.13.6", default-features = false, features = ["digest", "sec1"] }
+ecdsa = {version = "0.16.9"}
+
+zkwasm-rust-sdk={git="https://github.com/DelphinusLab/zkWasm-rust",branch="moore/tiny_keccak"}
 
 [dev-dependencies]
 alloy-eips = { workspace = true, features = ["arbitrary", "kzg", "serde"] }
@@ -74,7 +78,7 @@ serde_json.workspace = true
 assert_matches.workspace = true
 
 [features]
-default = ["std"]
+default = ["std","k256"]
 std = [
 	"alloy-eips/std",
 	"c-kzg?/std",

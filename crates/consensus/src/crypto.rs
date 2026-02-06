@@ -242,12 +242,12 @@ pub mod secp256k1 {
 
 #[cfg(feature = "secp256k1")]
 mod impl_secp256k1 {
-    pub(crate) use ::secp256k1::Error;
-    use ::secp256k1::{
+    use alloy_primitives::{keccak256, Address, Signature, B256, U256};
+    pub(crate) use secp256k1::Error;
+    use secp256k1::{
         ecdsa::{RecoverableSignature, RecoveryId},
         Message, PublicKey, SecretKey, SECP256K1,
     };
-    use alloy_primitives::{keccak256, Address, Signature, B256, U256};
 
     /// Recovers the address of the sender using secp256k1 pubkey recovery.
     ///
@@ -319,10 +319,172 @@ mod impl_k256 {
             recid ^= 1;
         }
         let recid = RecoveryId::from_byte(recid).expect("recovery ID is valid");
-
+        #[cfg(target_pointer_width = "32")]
+        let recovered_key = recover_from_prehash_wasm32(&msg[..], &signature, recid)?;
+        #[cfg(target_pointer_width = "64")]
+        let recovered_key = recover_from_prehash(&msg[..], &signature, recid)?;
         // recover key
-        let recovered_key = VerifyingKey::recover_from_prehash(&msg[..], &signature, recid)?;
+        // let recovered_key = VerifyingKey::recover_from_prehash(&msg[..], &signature, recid)?;
         Ok(public_key_to_address(recovered_key))
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    fn recover_from_prehash_wasm32(
+        prehash: &[u8],
+        signature: &k256::ecdsa::Signature,
+        recovery_id: RecoveryId,
+    ) -> Result<VerifyingKey, Error> {
+        type C = k256::Secp256k1;
+        use ecdsa::hazmat::bits2field;
+        use elliptic_curve::{
+            bigint::{CheckedAdd, Limb},
+            ops::Reduce,
+            point::{AffinePoint, DecompressPoint},
+            Curve, FieldBytesEncoding, PrimeField, Scalar, ScalarPrimitive,
+        };
+
+        let (r, s) = signature.split_scalars();
+        let sig_r = ScalarPrimitive::<C>::from(r);
+        let sig_r = sig_r.as_limbs();
+        let sig_s = ScalarPrimitive::<C>::from(s);
+        let sig_s = sig_s.as_limbs();
+
+        let z = <Scalar<C> as Reduce<<C as Curve>::Uint>>::reduce_bytes(&bits2field::<C>(prehash)?);
+        let limb_z: ScalarPrimitive<C> = z.as_ref().into();
+        let limb_z = limb_z.as_limbs();
+
+        let to_u64_limbs = |l: &[Limb]| -> [u64; 4] {
+            [
+                (u64::from(l[0])) | ((u64::from(l[1])) << 32),
+                (u64::from(l[2])) | ((u64::from(l[3])) << 32),
+                (u64::from(l[4])) | ((u64::from(l[5])) << 32),
+                (u64::from(l[6])) | ((u64::from(l[7])) << 32),
+            ]
+        };
+        let sig_r = to_u64_limbs(&sig_r);
+        let sig_s = to_u64_limbs(&sig_s);
+        let limb_z = to_u64_limbs(&limb_z);
+
+        let mut r_bytes = r.to_repr();
+        if recovery_id.is_x_reduced() {
+            match Option::<<C as Curve>::Uint>::from(
+                <C as Curve>::Uint::decode_field_bytes(&r_bytes).checked_add(&C::ORDER),
+            ) {
+                Some(restored) => r_bytes = restored.encode_field_bytes(),
+                // No reduction should happen here if r was reduced
+                None => return Err(Error::new()),
+            };
+        }
+        let R = AffinePoint::<k256::Secp256k1>::decompress(
+            &r_bytes,
+            u8::from(recovery_id.is_y_odd()).into(),
+        );
+        if R.is_none().into() {
+            return Err(Error::new());
+        }
+
+        let r_scalar = ScalarPrimitive::<C>::from_bytes(&r_bytes).unwrap();
+        // In target wasm32_unknown_unknown, the Limb Word is 32 bit instead of 64 bit
+        let point_r_x_limbs = r_scalar.as_limbs();
+        let point_r_y_is_odd = recovery_id.is_y_odd() as u64;
+        let [x0, x1, x2, x3] = to_u64_limbs(&point_r_x_limbs);
+        let point_r = [x0, x1, x2, x3, point_r_y_is_odd];
+
+        let (pk_x, pk_y_is_odd) =
+            zkwasm_rust_sdk::ecrecover::ecrecover(&sig_r, &sig_s, &limb_z, &point_r);
+        let mut pk_x_bytes = [0u8; 32];
+        pk_x.to_big_endian(&mut pk_x_bytes);
+        let pk = AffinePoint::<k256::Secp256k1>::decompress(
+            &pk_x_bytes.into(),
+            (pk_y_is_odd as u8).into(),
+        )
+        .unwrap();
+        VerifyingKey::from_affine(pk)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn recover_from_prehash(
+        prehash: &[u8],
+        signature: &k256::ecdsa::Signature,
+        recovery_id: RecoveryId,
+    ) -> Result<VerifyingKey, Error> {
+        // )  {
+        type C = k256::Secp256k1;
+        use ecdsa::hazmat::bits2field;
+        // use ecdsa::signature::hazmat::PrehashVerifier;
+        use elliptic_curve::{
+            bigint::{CheckedAdd, Integer, Limb, U256},
+            ops::Reduce,
+            point::{AffinePoint, DecompressPoint},
+            Curve, FieldBytesEncoding, PrimeField, Scalar, ScalarPrimitive,
+        };
+
+        pub fn scalar_from_limbs(slice: &[Limb]) -> Option<U256> {
+            if slice.len() != U256::LIMBS {
+                return None;
+            }
+            let mut arr = [Limb::ZERO; U256::LIMBS];
+            let mut i = 0;
+            while i < U256::LIMBS {
+                arr[i] = slice[i];
+                i += 1;
+            }
+            Some(U256::new(arr))
+        }
+
+        let (r, s) = signature.split_scalars();
+        let sig_r: ScalarPrimitive<C> = r.into();
+        let sig_r = sig_r.as_limbs();
+        let sig_s: ScalarPrimitive<C> = s.into();
+        let sig_s = sig_s.as_limbs();
+
+        let z = <Scalar<C> as Reduce<<C as Curve>::Uint>>::reduce_bytes(&bits2field::<C>(prehash)?);
+        let limb_z: ScalarPrimitive<C> = z.as_ref().into();
+        let limb_z = limb_z.as_limbs();
+
+        let mut r_bytes = r.to_repr();
+        if recovery_id.is_x_reduced() {
+            match Option::<<C as Curve>::Uint>::from(
+                <C as Curve>::Uint::decode_field_bytes(&r_bytes).checked_add(&C::ORDER),
+            ) {
+                Some(restored) => r_bytes = restored.encode_field_bytes(),
+                // No reduction should happen here if r was reduced
+                None => return Err(Error::new()),
+            };
+        }
+        let R = AffinePoint::<k256::Secp256k1>::decompress(
+            &r_bytes,
+            u8::from(recovery_id.is_y_odd()).into(),
+        );
+
+        if R.is_none().into() {
+            return Err(Error::new());
+        }
+
+        let r_scalar = ScalarPrimitive::<C>::from_bytes(&r_bytes).unwrap();
+        let point_r_x_limbs = r_scalar.as_limbs();
+        let point_r_y = recovery_id.is_y_odd() as u64;
+
+        let sig_r = sig_r.iter().map(|x| x.0).collect::<Vec<u64>>();
+        let sig_s = sig_s.iter().map(|x| x.0).collect::<Vec<u64>>();
+        let limb_z = limb_z.iter().map(|x| x.0).collect::<Vec<u64>>();
+        let mut point_r = point_r_x_limbs.iter().map(|x| x.0).collect::<Vec<u64>>();
+        point_r.push(point_r_y);
+        let (pk_x, pk_y_is_odd) =
+            zkwasm_rust_sdk::ecrecover::ecrecover(&sig_s, &sig_r, &limb_z, &point_r);
+        let mut pk_x_bytes = [0u8; 32];
+        pk_x.to_big_endian(&mut pk_x_bytes);
+        let pk = AffinePoint::<k256::Secp256k1>::decompress(
+            &pk_x_bytes.into(),
+            (pk_y_is_odd as u8).into(),
+        )
+        .unwrap();
+        let vk = VerifyingKey::from_affine(pk)?;
+
+        // Ensure signature verifies with the recovered key
+        // vk.verify_prehash(prehash, signature)?;
+
+        Ok(vk)
     }
 
     /// Signs message with the given secret key.
