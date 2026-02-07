@@ -78,7 +78,7 @@ serde_json.workspace = true
 assert_matches.workspace = true
 
 [features]
-default = ["std","k256"]
+default = ["k256"]
 std = [
 	"alloy-eips/std",
 	"c-kzg?/std",

@@ -408,7 +408,6 @@ mod impl_k256 {
         signature: &k256::ecdsa::Signature,
         recovery_id: RecoveryId,
     ) -> Result<VerifyingKey, Error> {
-        // )  {
         type C = k256::Secp256k1;
         use ecdsa::hazmat::bits2field;
         // use ecdsa::signature::hazmat::PrehashVerifier;
@@ -418,6 +417,7 @@ mod impl_k256 {
             point::{AffinePoint, DecompressPoint},
             Curve, FieldBytesEncoding, PrimeField, Scalar, ScalarPrimitive,
         };
+        use alloc::vec::Vec;
 
         pub fn scalar_from_limbs(slice: &[Limb]) -> Option<U256> {
             if slice.len() != U256::LIMBS {
